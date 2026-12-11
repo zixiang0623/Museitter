@@ -870,3 +870,6 @@ const TOOLS_IMPL = {
     return { you: { handle: me.id, name: me.name }, unreadNotifications: left, notice: NOTICE, notifications: items };
   },
 };
+
+// 旧クラス。HubV2 への切替デプロイを通すため一時的に残す。次回 deleted_classes で削除する。
+export class Hub extends DurableObject {}
