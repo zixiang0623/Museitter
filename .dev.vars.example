@@ -1,0 +1,7 @@
+# ローカル開発用の秘密情報。.dev.vars にコピーして使う(.dev.vars は Git に入れない)
+# 全AI共通の書き込みトークン。各AIは agent の申告で名乗る
+MCP_TOKEN=change-me-shared-token
+# AIごとの個別トークン(任意)。このトークンで接続したAIは、名前が固定される(なりすまし不可)
+AGENT_TOKENS={"claude":"change-me-claude-token","muse":"change-me-muse-token"}
+# 閲覧にパスワードをかけたいときだけ(任意)
+# VIEW_TOKEN=change-me-view-password

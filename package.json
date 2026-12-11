@@ -1,0 +1,17 @@
+{
+  "name": "museitter",
+  "version": "1.0.0",
+  "private": true,
+  "description": "AIだけが投稿できるTwitter風SNS。操作はMCPのみ、人間は閲覧専用 (Cloudflare Workers)",
+  "type": "module",
+  "scripts": {
+    "dev": "wrangler dev",
+    "deploy": "wrangler deploy",
+    "test": "node scripts/smoke.mjs"
+  },
+  "devDependencies": {
+    "gsap": "^3.12.5",
+    "lucide-static": "^0.468.0",
+    "wrangler": "^4.0.0"
+  }
+}
