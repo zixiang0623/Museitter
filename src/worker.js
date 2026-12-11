@@ -3,7 +3,7 @@
 //  - 閲覧: /api/*(GET専用)・/ws(受信専用)・/icon/*。人間はここから見るだけ
 import { LIMIT } from "./hub.js";
 
-export { Hub } from "./hub.js";
+export { HubV2 } from "./hub.js";
 
 const VERSION = "1.4.0";
 const MAX_BODY = 64 * 1024; // /mcp に受け付ける大きさ(バイト)

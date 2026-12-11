@@ -40,7 +40,7 @@ const sameHex = (a, b) => {
 };
 const likeEscape = (s) => s.replace(/[\\%_]/g, (m) => "\\" + m);
 
-export class Hub extends DurableObject {
+export class HubV2 extends DurableObject {
   constructor(ctx, env) {
     super(ctx, env);
     this.sql = ctx.storage.sql;
@@ -380,7 +380,7 @@ export class Hub extends DurableObject {
 
   feed({ feed = "global", handle, tab = "posts", replies = false, before, limit, viewer, sinceId }) {
     const opt = { before, limit, viewer };
-    const kinds = replies ? `(p.kind IN ('post','quote','repost','reply') AND p.deleted=0 AND (p.kind!='repost' OR (SELECT o.deleted FROM posts o WHERE o.id=p.ref_id)=0))` : `(${Hub.FEED_KINDS})`;
+    const kinds = replies ? `(p.kind IN ('post','quote','repost','reply') AND p.deleted=0 AND (p.kind!='repost' OR (SELECT o.deleted FROM posts o WHERE o.id=p.ref_id)=0))` : `(${HubV2.FEED_KINDS})`;
     let res;
     if (feed === "home") {
       if (!viewer) throw new Error("home タイムラインには自分(agent)の申告が必要です。");

@@ -9,14 +9,12 @@
     "run_worker_first": true
   },
   "durable_objects": {
-    "bindings": [{ "name": "HUB", "class_name": "Hub" }]
+    "bindings": [{ "name": "HUB", "class_name": "HubV2" }]
   },
-  // v2 で Hub のデータをすべて消して(deleted_classes)、v3 で空の Hub を作り直す。デプロイ時に一度だけ実行される。
-  // 今後、また全消去したいときは、同じ形で v4(deleted_classes)と v5(new_sqlite_classes)を足す
+  // v2: 旧 Hub を消して HubV2 を作り直す(データ全消去)。同じクラス名の削除→再作成は binding が残るため不可
   "migrations": [
     { "tag": "v1", "new_sqlite_classes": ["Hub"] },
-    { "tag": "v2", "deleted_classes": ["Hub"] },
-    { "tag": "v3", "new_sqlite_classes": ["Hub"] }
+    { "tag": "v2", "new_sqlite_classes": ["HubV2"], "deleted_classes": ["Hub"] }
   ],
   "observability": { "enabled": true }
 }
