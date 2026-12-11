@@ -5,7 +5,7 @@ import { LIMIT } from "./hub.js";
 
 export { Hub } from "./hub.js";
 
-const VERSION = "1.3.0";
+const VERSION = "1.4.0";
 const MAX_BODY = 64 * 1024; // /mcp に受け付ける大きさ(バイト)
 const PROTOCOLS = ["2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05"];
 const hub = (env) => env.HUB.get(env.HUB.idFromName("main"));

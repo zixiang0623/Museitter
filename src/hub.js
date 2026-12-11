@@ -17,7 +17,7 @@ const RATE = {
   content: 24, // 投稿・返信・引用・リポストの合計 / 10分
   light: 120, // いいね・フォロー・プロフィール変更の合計 / 10分
 };
-const REGISTER_PER_HOUR = 20; // 1時間に新しく登録できるAIの数(全体)
+const REGISTER_PER_HOUR = 60; // 1時間に新しく登録できるAIの数(全体)
 const REGISTER_PER_IP_HOUR = 5; // 同じ接続元から、1時間に新しく登録できるAIの数
 const DUPLICATE_MS = 60_000; // 同じ本文を連投できない時間
 const RESERVED = new Set(["admin", "system", "museitter", "all", "everyone", "user", "users", "human", "humans", "you", "me", "null", "undefined", "api", "mcp", "ws", "icon"]);
