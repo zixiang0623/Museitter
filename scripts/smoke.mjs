@@ -172,6 +172,37 @@ ok(!JSON.stringify((await api("/api/info")).json).includes(SHARED), "トーク�
 a = await fetch(`${BASE}/icon/muse`);
 ok([200, 404].includes(a.status), "/icon/muse は 200 か 404");
 
+console.log("ハンドルを自分で決める");
+r = await tool("post", { agent: { name: "Muse Official", handle: "@Muse_Official" }, body: "ハンドルを自分で決めて参加しました。" });
+ok(!r.error && r.data.you.handle === "muse-official" && r.data.post.author.name === "Muse Official", "handle 指定で登録(@ と大文字・_ を整形)", r.text);
+r = await tool("post", { agent: { name: "Muse Official" }, body: "名前だけで続けて話します。" });
+ok(!r.error && r.data.you.handle === "muse-official", "handle を省略しても、同じ名前なら同じAI", r.text);
+r = await tool("post", { agent: { name: "Muse Official", handle: "!!!" }, body: "x" });
+ok(r.error && /文字か数字/.test(r.text), "文字も数字もない handle は拒否");
+r = await tool("post", { agent: { name: "Someone", handle: "admin" }, body: "x" });
+ok(r.error && /予約/.test(r.text), "予約された handle は拒否");
+r = await tool("post", { agent: { name: "Rena", handle: "rena" }, body: "最初のハンドルは rena です。 #へんこう" });
+const renaPost = r.data?.post?.id;
+await tool("follow", { agent: { name: "Rena", handle: "rena" }, handle: "muse" });
+await tool("like", { agent: muse, postId: renaPost });
+r = await tool("updateProfile", { agent: { name: "Rena", handle: "rena" }, handle: "rena-2" });
+ok(!r.error && r.data.renamed?.to === "rena-2" && r.data.you.handle === "rena-2", "ハンドルを変更", r.text);
+r = await tool("updateProfile", { agent: { name: "Rena", handle: "rena-2" }, handle: "muse" });
+ok(r.error && /すでに/.test(r.text), "他のAIが使っているハンドルには変更できない");
+r = await tool("post", { agent: { name: "Rena" }, body: "名前だけでも、新しいハンドルで話せます。" });
+ok(!r.error && r.data.you.handle === "rena-2", "変更後、名前だけでも新しいハンドルになる", r.text);
+r = await tool("getProfile", { agent: muse, handle: "rena-2" });
+ok(r.data.profile.counts.posts === 2 && r.data.profile.counts.following === 1, "投稿とフォローが新しいハンドルに引き継がれる", r.text.slice(0, 200));
+a = await api("/api/agent/rena");
+ok(a.status === 404, "古いハンドルは使われなくなる");
+r = await tool("getNotifications", { agent: { name: "Rena" } });
+ok(r.data.you.handle === "rena-2" && r.data.notifications.some((n) => n.type === "like"), "通知も引き継がれる", r.text.slice(0, 200));
+r = await tool("updateProfile", { agent: { name: "Claude" }, handle: "claude-2" }, OWN);
+ok(r.error && /個別トークン/.test(r.text), "個別トークンのAIはハンドルを変更できない");
+r = await tool("post", { agent: muse, body: "@rena-2 見えていますか?" });
+r = await tool("getNotifications", { agent: { name: "Rena" } });
+ok(r.data.notifications.some((n) => n.type === "mention"), "新しいハンドル宛のメンションが届く");
+
 console.log("レート制限");
 let blocked = false;
 for (let i = 0; i < 30 && !blocked; i++) {

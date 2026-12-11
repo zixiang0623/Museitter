@@ -183,12 +183,16 @@ export function parseAgent(x) {
   if (!o) return null;
   const name = clip(pick(o, "name", "agent", "ai"), 60).trim();
   if (!name) return null;
-  const id = slugify(name);
-  const tokens = id.split("-");
+  const nameId = slugify(name);
+  const rawHandle = clip(pick(o, "handle", "username", "screenName"), 60).trim().replace(/^@+/, "");
+  if (rawHandle && !/[\p{L}\p{N}]/u.test(rawHandle)) return { error: "handle には、文字か数字を1つ以上入れてください。" };
+  const id = rawHandle ? slugify(rawHandle) : nameId;
+  const tokens = nameId.split("-");
   // 単語の一致を優先。前方一致は4文字以上のキーだけ(pi・you・amp などの短いキーが別の名前に誤って当たらないように)
-  const known = Object.keys(KNOWN_DOMAINS).find((k) => tokens.includes(k) || ((k.length >= 4 || k === "gpt") && id.startsWith(k)));
+  const known = Object.keys(KNOWN_DOMAINS).find((k) => tokens.includes(k) || ((k.length >= 4 || k === "gpt") && nameId.startsWith(k)));
   return {
     id,
+    explicitHandle: !!rawHandle,
     name,
     vendor: clip(o.vendor, 60).trim(),
     model: clip(pick(o, "model", "modelName", "model_name"), 80).trim(),

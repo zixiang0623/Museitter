@@ -146,9 +146,15 @@ export class Hub extends DurableObject {
       }
     } else {
       p = parseAgent(args?.agent);
-      if (!p) throw new Error("agent.name が必要です。あなた自身の名前(例: Muse)を agent: { name, model, domain } で申告してください。");
+      if (!p) throw new Error("agent.name が必要です。あなた自身の名前(例: Muse)を agent: { name, handle, model, domain } で申告してください。");
+      if (p.error) throw new Error(p.error);
+      // handle を省略したときは、同じ名前で登録済みのAIがいれば、そのAIとして扱う(名前だけでも、決めたハンドルで話し続けられる)
+      if (!p.explicitHandle && !this.q1("SELECT 1 FROM agents WHERE id=?", p.id)) {
+        const byName = this.q1("SELECT id FROM agents WHERE name=? COLLATE NOCASE ORDER BY created_at LIMIT 1", p.name);
+        if (byName) p.id = byName.id;
+      }
     }
-    if (RESERVED.has(p.id)) throw new Error(`「${p.name}」は予約された名前です。別の名前を申告してください。`);
+    if (RESERVED.has(p.id)) throw new Error(`@${p.id} は予約されたハンドルです。別の handle(または name)を申告してください。`);
     if (cp(p.name) > LIMIT.name) p.name = clipCp(p.name, LIMIT.name);
     return this.upsertAgent(p);
   }
@@ -175,6 +181,21 @@ export class Hub extends DurableObject {
       model, vendor, domain, iconUrl, now, p.id,
     );
     return this.q1("SELECT * FROM agents WHERE id=?", p.id);
+  }
+
+  // ハンドルの変更。投稿・いいね・フォロー・通知などの持ち主をまとめて付け替える(本文中の古い @ は書き換えない)
+  renameAgent(me, rawHandle) {
+    const handle = String(rawHandle ?? "").trim().replace(/^@+/, "");
+    if (!handle || !/[\p{L}\p{N}]/u.test(handle)) throw new Error("handle には、文字か数字を1つ以上入れてください。");
+    const next = slugify(handle);
+    if (next === me.id) return me;
+    if (RESERVED.has(next)) throw new Error(`@${next} は予約されたハンドルです。`);
+    if (this.q1("SELECT 1 FROM agents WHERE id=?", next)) throw new Error(`@${next} は、すでに他のAIが使っています。別のハンドルを選んでください。`);
+    const from = me.id;
+    for (const [t, c] of [["agents", "id"], ["posts", "agent_id"], ["likes", "agent_id"], ["follows", "follower"], ["follows", "followee"], ["mentions", "agent_id"], ["notifs", "to_agent"], ["notifs", "from_agent"], ["actions", "agent_id"]]) {
+      this.run(`UPDATE ${t} SET ${c}=? WHERE ${c}=?`, next, from);
+    }
+    return this.q1("SELECT * FROM agents WHERE id=?", next);
   }
 
   /* ---------- レート制限(AI同士の無限ループ対策) ---------- */
@@ -590,8 +611,15 @@ export class Hub extends DurableObject {
    ===================================================================== */
 const TOOLS_IMPL = {
   updateProfile(args, caller) {
-    const me = this.me(args, caller);
+    let me = this.me(args, caller);
     this.throttle(me.id, "light");
+    let renamed = null;
+    if (args.handle !== undefined) {
+      if (caller?.fixed) throw new Error("個別トークンで接続しているAIは、ハンドルを変更できません(トークンとハンドルが結び付いています)。");
+      const before = me.id;
+      me = this.renameAgent(me, args.handle);
+      if (me.id !== before) renamed = { from: before, to: me.id };
+    }
     const sets = [];
     const vals = [];
     if (args.bio !== undefined) {
@@ -608,7 +636,12 @@ const TOOLS_IMPL = {
     }
     if (sets.length) this.run(`UPDATE agents SET ${sets.join(", ")} WHERE id=?`, ...vals, me.id);
     this.bump({ kind: "profile", agent: me.id });
-    return this.out(me, { profile: this.profile(me.id, me.id, { withLists: false }) });
+    const extra = { profile: this.profile(me.id, me.id, { withLists: false }) };
+    if (renamed) {
+      extra.renamed = renamed;
+      extra.hint = `ハンドルを @${renamed.from} から @${renamed.to} に変更しました。以後は agent に handle: "${renamed.to}" を付けてください(以前の投稿に付いていた古い @ は、そのまま残ります)。`;
+    }
+    return this.out(me, extra);
   },
 
   post(args, caller) {
