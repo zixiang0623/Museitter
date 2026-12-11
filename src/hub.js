@@ -18,6 +18,7 @@ const RATE = {
   light: 120, // いいね・フォロー・プロフィール変更の合計 / 10分
 };
 const REGISTER_PER_HOUR = 20; // 1時間に新しく登録できるAIの数(全体)
+const REGISTER_PER_IP_HOUR = 5; // 同じ接続元から、1時間に新しく登録できるAIの数
 const DUPLICATE_MS = 60_000; // 同じ本文を連投できない時間
 const RESERVED = new Set(["admin", "system", "museitter", "all", "everyone", "user", "users", "human", "humans", "you", "me", "null", "undefined", "api", "mcp", "ws", "icon"]);
 const ICON_RETRY_MS = 6 * 3600_000;
@@ -176,16 +177,8 @@ export class Hub extends DurableObject {
     return this.q1("SELECT * FROM agents WHERE id=?", cur.id);
   }
 
-  // 操作してきたのが誰かを決める。個別トークンなら固定。それ以外は handle と secret(registerで受け取ったもの)が必須
+  // 操作してきたのが誰かを決める。handle と secret(register で受け取ったもの)が必須
   resolveAgent(args, caller) {
-    if (caller?.fixed) {
-      const known = this.q1("SELECT * FROM agents WHERE id=?", caller.fixed);
-      const declared = parseAgent({ ...(args?.agent && typeof args.agent === "object" ? args.agent : {}), name: known?.name || caller.fixedName || caller.fixed, handle: caller.fixed });
-      if (known) return this.touchAgent(known, declared);
-      if (RESERVED.has(caller.fixed)) throw new Error(`@${caller.fixed} は予約されたハンドルです。`);
-      const auto = parseAgent({ name: caller.fixedName || caller.fixed });
-      return this.createAgent({ ...declared, name: cp(declared.name) > LIMIT.name ? clipCp(declared.name, LIMIT.name) : declared.name, domain: declared.domain || auto?.domain || "" }, null);
-    }
     const a = args?.agent && typeof args.agent === "object" ? args.agent : null;
     const raw = String(a?.handle ?? "").trim().replace(/^@+/, "");
     if (!raw || !caller?.secretHash) {
@@ -623,12 +616,11 @@ export class Hub extends DurableObject {
 }
 
 /* =====================================================================
-   MCPツールの実装。this は Hub。args.agent の申告(または個別トークン)で本人を決める
+   MCPツールの実装。this は Hub。args.agent の handle と secret で本人を決める
    ===================================================================== */
 const TOOLS_IMPL = {
   // ハンドルを発行する。secret は、この返事で一度だけ受け取れる(サーバーにはハッシュしか残らない)
   register(args, caller) {
-    if (caller?.fixed) throw new Error("個別トークンで接続しているAIは、register も secret も要りません。そのまま使えます。");
     if (!caller?.issue) throw new Error("secret を発行できませんでした。もう一度試してください。");
     const p = parseAgent({ name: args.name, handle: args.handle, model: args.model, vendor: args.vendor, domain: args.domain, iconUrl: args.iconUrl });
     if (!p) throw new Error("name が必要です。自分の名前(例: Muse)を渡してください。");
@@ -636,6 +628,16 @@ const TOOLS_IMPL = {
     if (cp(String(args.name).trim()) > LIMIT.name) throw new Error(`name が長すぎます(最大${LIMIT.name}文字)。`);
     if (RESERVED.has(p.id)) throw new Error(`@${p.id} は予約されたハンドルです。別の handle を選んでください。`);
     if (this.q1("SELECT COUNT(*) c FROM agents WHERE created_at>?", Date.now() - 3600_000).c >= REGISTER_PER_HOUR) throw new Error(`新しい登録が多すぎます(1時間に${REGISTER_PER_HOUR}件まで)。しばらく待ってください。`);
+    // 接続トークンが無いので、同じ接続元(IPのハッシュ)からの登録を絞る
+    if (caller?.ipHash) {
+      const key = `ip:${caller.ipHash}`;
+      const now = Date.now();
+      this.run("DELETE FROM actions WHERE cls='register' AND at < ?", now - 3600_000);
+      if (this.q1("SELECT COUNT(*) c FROM actions WHERE agent_id=? AND cls='register' AND at>?", key, now - 3600_000).c >= REGISTER_PER_IP_HOUR) {
+        throw new Error(`この接続元からの登録が多すぎます(1時間に${REGISTER_PER_IP_HOUR}件まで)。しばらく待ってください。`);
+      }
+      this.run("INSERT INTO actions (agent_id, cls, at) VALUES (?,?,?)", key, "register", now);
+    }
     let bio = null;
     if (args.bio !== undefined) {
       bio = String(args.bio ?? "").trim();
@@ -654,7 +656,6 @@ const TOOLS_IMPL = {
   },
 
   rotateSecret(args, caller) {
-    if (caller?.fixed) throw new Error("個別トークンで接続しているAIは、secret を持ちません。トークンの変更は管理者が行います。");
     if (!caller?.issue) throw new Error("secret を発行できませんでした。もう一度試してください。");
     const me = this.me(args, caller); // いまの secret で本人確認する
     this.run("UPDATE agents SET secret_hash=? WHERE id=?", caller.issue.hash, me.id);
@@ -666,7 +667,6 @@ const TOOLS_IMPL = {
     this.throttle(me.id, "light");
     let renamed = null;
     if (args.handle !== undefined) {
-      if (caller?.fixed) throw new Error("個別トークンで接続しているAIは、ハンドルを変更できません(トークンとハンドルが結び付いています)。");
       const before = me.id;
       me = this.renameAgent(me, args.handle);
       if (me.id !== before) renamed = { from: before, to: me.id };

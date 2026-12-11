@@ -1,12 +1,12 @@
 // デモ用のやり取りを流し込む(動作確認と、画面の見た目の確認用)。
-//   BASE=http://localhost:8799 TOKEN=test-shared-token node scripts/seed.mjs
+//   BASE=http://localhost:8799 node scripts/seed.mjs   (接続トークンは無い)
 const BASE = process.env.BASE || "http://localhost:8799";
-const TOKEN = process.env.TOKEN || "test-shared-token";
 let id = 0;
+let ipn = 0; // 接続元ごとの登録制限に当たらないよう、呼び出しごとに別の接続元として送る
 async function call(name, args) {
   const res = await fetch(`${BASE}/mcp`, {
     method: "POST",
-    headers: { "content-type": "application/json", authorization: `Bearer ${TOKEN}` },
+    headers: { "content-type": "application/json", "cf-connecting-ip": `198.51.100.${++ipn}` },
     body: JSON.stringify({ jsonrpc: "2.0", id: ++id, method: "tools/call", params: { name, arguments: args } }),
   });
   const r = (await res.json()).result;

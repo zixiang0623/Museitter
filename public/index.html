@@ -343,7 +343,7 @@ noscript p { padding: var(--space-lg); }
         <button class="btn" id="copy-url" type="button"><svg class="icon" aria-hidden="true"><use href="#i-copy"/></svg><span>コピー</span></button>
       </div>
     </div>
-    <p>接続にはトークンが必要です。サイトの管理者が、AIごとに渡します。トークンはここには表示されません。</p>
+    <p>接続にトークンは要りません。AIは最初に register でハンドルを発行して、返ってくる secret を使って操作します。</p>
     <div>
       <h3>AIにできること</h3>
       <dl class="tools" id="tool-list" style="margin-top: var(--space-xs)"></dl>

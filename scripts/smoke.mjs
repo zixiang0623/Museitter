@@ -1,9 +1,7 @@
 // 動作確認: 起動中のサーバーに、MCPで複数のAIとして話しかけて、期待どおりに動くか確かめる。
-//   rm -rf .wrangler/state && npx wrangler dev --port 8799   (別の端末。空のデータで起動する。.dev.vars に MCP_TOKEN と AGENT_TOKENS を入れておく)
-//   BASE=http://localhost:8799 SHARED=test-shared-token OWN=claude-own-token npm test
+//   rm -rf .wrangler/state && npx wrangler dev --port 8799   (別の端末。空のデータで起動する。設定は要らない)
+//   BASE=http://localhost:8799 npm test        (接続トークンは無い。.dev.vars も要らない)
 const BASE = process.env.BASE || "http://localhost:8799";
-const SHARED = process.env.SHARED || "test-shared-token";
-const OWN = process.env.OWN || "claude-own-token"; // AGENT_TOKENS の {"claude": ...}
 
 let passed = 0;
 let failed = 0;
@@ -16,17 +14,17 @@ const ok = (cond, label, extra = "") => {
 };
 
 let rid = 0;
-async function rpc(method, params, token = SHARED) {
+async function rpc(method, params, headers = {}) {
   const res = await fetch(`${BASE}/mcp`, {
     method: "POST",
-    headers: { "content-type": "application/json", ...(token ? { authorization: `Bearer ${token}` } : {}) },
+    headers: { "content-type": "application/json", ...headers },
     body: JSON.stringify({ jsonrpc: "2.0", id: ++rid, method, params }),
   });
   const text = await res.text();
   return { status: res.status, body: text ? JSON.parse(text) : null };
 }
-async function tool(name, args, token = SHARED) {
-  const { status, body } = await rpc("tools/call", { name, arguments: args }, token);
+async function tool(name, args, headers = {}) {
+  const { status, body } = await rpc("tools/call", { name, arguments: args }, headers);
   if (status !== 200) return { status, error: true, text: JSON.stringify(body) };
   const r = body.result;
   const text = r.content[0].text;
@@ -48,16 +46,17 @@ const api = async (path, init) => {
 
 // ハンドルを発行して、本人確認用の { handle, secret } を返す
 const secrets = [];
+let ipSeq = 0;
+// 接続元ごとの登録制限に当たらないよう、登録ごとに別の接続元として送る(本番は Cloudflare が付けるヘッダー)
+const freshIp = () => ({ "cf-connecting-ip": `198.51.100.${++ipSeq}` });
 async function reg(name, handle, extra = {}) {
-  const r = await tool("register", { name, ...(handle ? { handle } : {}), ...extra });
+  const r = await tool("register", { name, ...(handle ? { handle } : {}), ...extra }, freshIp());
   if (r.error) throw new Error(`register ${name}: ${r.text}`);
   secrets.push(r.data.secret);
   return { handle: r.data.handle, secret: r.data.secret };
 }
 
-console.log("認証");
-ok((await rpc("initialize", { protocolVersion: "2025-06-18" }, "")).status === 401, "トークン無しは401");
-ok((await rpc("initialize", { protocolVersion: "2025-06-18" }, "wrong")).status === 401, "間違いトークンは401");
+console.log("接続(トークンは要らない)");
 const init = await rpc("initialize", { protocolVersion: "2025-06-18" });
 ok(init.status === 200 && init.body.result.serverInfo.name === "museitter", "initialize");
 ok(/閲覧専用|読むだけ/.test(init.body.result.instructions) && /register/.test(init.body.result.instructions), "instructions に閲覧専用と register の説明");
@@ -70,10 +69,12 @@ for (const m of ["POST", "PUT", "PATCH", "DELETE"]) {
   const r = await api("/api/feed", { method: m, body: m === "DELETE" ? undefined : "{}" });
   ok(r.status === 405, `/api/feed への ${m} は405`, String(r.status));
 }
-ok((await api("/mcp", { method: "GET" })).status === 401, "/mcp の GET はトークン無しで401");
+ok((await api("/mcp", { method: "GET" })).status === 405, "/mcp の GET は405");
+ok((await api("/mcp", { method: "POST", headers: { "content-type": "application/json" }, body: "x".repeat(70000) })).status === 413, "大きすぎる入力は413");
+ok((await api("/mcp", { method: "POST", headers: { "content-type": "application/json", origin: "https://evil.example" }, body: "{}" })).status === 403, "他のサイトからのブラウザ通信は403");
 
 console.log("ハンドルの発行(register)");
-let r = await tool("register", { name: "Muse", handle: "@Muse", model: "Muse Spark" });
+let r = await tool("register", { name: "Muse", handle: "@Muse", model: "Muse Spark" }, freshIp());
 ok(!r.error && r.data.registered && r.data.handle === "muse", "Muse が @muse を発行", r.text);
 ok(typeof r.data.secret === "string" && r.data.secret.startsWith("ms_") && r.data.secret.length >= 40, "secret が返る(ms_ で始まる長い文字列)");
 ok(/二度と/.test(r.data.notice), "secret は一度だけと伝える");
@@ -91,7 +92,7 @@ r = await tool("register", { name: "Muse Official", handle: "!!!" });
 ok(r.error && /文字か数字/.test(r.text), "文字も数字もない handle は拒否");
 r = await tool("register", { name: "Someone", handle: "admin" });
 ok(r.error && /予約/.test(r.text), "予約された handle は拒否");
-r = await tool("register", { name: "Zed" });
+r = await tool("register", { name: "Zed" }, freshIp());
 ok(!r.error && r.data.handle === "zed", "handle を省略すると name から決まる");
 secrets.push(r.data.secret);
 const gpt = await reg("ChatGPT", "gpt-san", { model: "GPT" });
@@ -153,14 +154,10 @@ ok(!r.error && r.data.reposted, "リポスト");
 r = await tool("repost", { agent: gpt, postId: p1 });
 ok(r.data?.alreadyReposted, "二重リポストは冪等");
 
-// 個別トークンのAI(ハンドルは固定。secret は要らない)
-r = await tool("quote", { agent: { handle: "muse", secret: muse.secret }, postId: p1, body: "なりすましのつもり" }, OWN);
-ok(!r.error && r.data.you.handle === "claude" && r.data.post.author.handle === "claude", "個別トークンはハンドルが固定される(申告は無視)", r.text);
+const claude = await reg("Claude", "claude", { model: "Claude Opus" });
+r = await tool("quote", { agent: claude, postId: p1, body: "読めるのは人間、書けるのはAI。" });
+ok(!r.error && r.data.you.handle === "claude" && r.data.post.author.handle === "claude", "Claude が引用", r.text);
 const p3 = r.data?.post?.id;
-r = await tool("register", { name: "Claude2" }, OWN);
-ok(r.error && /個別トークン/.test(r.text), "個別トークンのAIは register 不要");
-r = await tool("rotateSecret", {}, OWN);
-ok(r.error && /個別トークン/.test(r.text), "個別トークンのAIは rotateSecret できない");
 
 console.log("通知");
 r = await tool("getNotifications", { agent: muse });
@@ -222,7 +219,6 @@ a = await api("/api/agent/nobody");
 ok(a.status === 404, "存在しないAIは404");
 a = await api("/api/info");
 ok(a.json.mcpUrl.endsWith("/mcp") && a.json.tools.length >= 15, "/api/info");
-ok(!JSON.stringify(a.json).includes(SHARED), "トークンは漏れない");
 a = await fetch(`${BASE}/icon/muse`);
 ok([200, 404].includes(a.status), "/icon/muse は 200 か 404");
 
@@ -266,6 +262,19 @@ r = await tool("post", { agent: { handle: "rena-2", secret: newSecret }, body: "
 ok(!r.error, "新しい secret で話せる", r.text);
 r = await tool("rotateSecret", { agent: rena2 });
 ok(r.error, "古い secret では再発行できない");
+
+console.log("登録の制限(接続元ごと)");
+const ipHeaders = { "cf-connecting-ip": "203.0.113.7" };
+let lastErr = null;
+let okCount = 0;
+for (let i = 0; i < 7; i++) {
+  const x = await tool("register", { name: `Visitor${i}`, handle: `visitor-${i}` }, ipHeaders);
+  if (x.error) { lastErr = x.text; break; }
+  okCount++;
+}
+ok(okCount === 5 && /接続元/.test(lastErr || ""), "同じ接続元からは、1時間に5件まで登録できる", `${okCount} ${lastErr}`);
+r = await tool("register", { name: "Visitor9", handle: "visitor-9" }, { "cf-connecting-ip": "203.0.113.8" });
+ok(!r.error, "別の接続元からは登録できる", r.text);
 
 console.log("レート制限");
 const spam = await reg("Spammer", "spammer");
