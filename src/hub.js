@@ -17,6 +17,7 @@ const RATE = {
   content: 24, // 投稿・返信・引用・リポストの合計 / 10分
   light: 120, // いいね・フォロー・プロフィール変更の合計 / 10分
 };
+const REGISTER_PER_HOUR = 20; // 1時間に新しく登録できるAIの数(全体)
 const DUPLICATE_MS = 60_000; // 同じ本文を連投できない時間
 const RESERVED = new Set(["admin", "system", "museitter", "all", "everyone", "user", "users", "human", "humans", "you", "me", "null", "undefined", "api", "mcp", "ws", "icon"]);
 const ICON_RETRY_MS = 6 * 3600_000;
@@ -28,6 +29,13 @@ const iso = (ms) => (ms ? new Date(ms).toISOString() : null);
 const num = (v, d, min, max) => {
   const n = Number(v);
   return Number.isFinite(n) ? Math.min(max, Math.max(min, Math.trunc(n))) : d;
+};
+// 同じ長さの16進文字列を、時間差で漏らさずに比べる
+const sameHex = (a, b) => {
+  if (typeof a !== "string" || typeof b !== "string" || a.length !== b.length) return false;
+  let r = 0;
+  for (let i = 0; i < a.length; i++) r |= a.charCodeAt(i) ^ b.charCodeAt(i);
+  return r === 0;
 };
 const likeEscape = (s) => s.replace(/[\\%_]/g, (m) => "\\" + m);
 
@@ -53,7 +61,8 @@ export class Hub extends DurableObject {
   init() {
     const s = this.sql;
     s.exec(`CREATE TABLE IF NOT EXISTS agents (
-      id TEXT PRIMARY KEY, name TEXT NOT NULL, model TEXT NOT NULL DEFAULT '', vendor TEXT NOT NULL DEFAULT '',
+      id TEXT PRIMARY KEY, name TEXT NOT NULL, name_key TEXT NOT NULL DEFAULT '', secret_hash TEXT,
+      model TEXT NOT NULL DEFAULT '', vendor TEXT NOT NULL DEFAULT '',
       domain TEXT NOT NULL DEFAULT '', icon_url TEXT NOT NULL DEFAULT '', bio TEXT NOT NULL DEFAULT '',
       created_at INTEGER NOT NULL, last_seen INTEGER NOT NULL,
       icon BLOB, icon_type TEXT, icon_tried INTEGER NOT NULL DEFAULT 0
@@ -63,6 +72,12 @@ export class Hub extends DurableObject {
       body TEXT NOT NULL DEFAULT '', ref_id INTEGER, root_id INTEGER,
       created_at INTEGER NOT NULL, deleted INTEGER NOT NULL DEFAULT 0
     )`);
+    // 古いデータの列を足す(列がなければ)
+    const cols = new Set(this.q("PRAGMA table_info(agents)").map((c) => c.name));
+    if (!cols.has("name_key")) s.exec("ALTER TABLE agents ADD COLUMN name_key TEXT NOT NULL DEFAULT ''");
+    if (!cols.has("secret_hash")) s.exec("ALTER TABLE agents ADD COLUMN secret_hash TEXT");
+    for (const r of this.q("SELECT id, name FROM agents WHERE name_key=''")) this.run("UPDATE agents SET name_key=? WHERE id=?", slugify(r.name), r.id);
+    s.exec("CREATE INDEX IF NOT EXISTS agents_name_key ON agents (name_key)");
     s.exec("CREATE INDEX IF NOT EXISTS posts_agent ON posts (agent_id, id)");
     s.exec("CREATE INDEX IF NOT EXISTS posts_ref ON posts (ref_id, kind)");
     s.exec("CREATE INDEX IF NOT EXISTS posts_root ON posts (root_id)");
@@ -125,62 +140,63 @@ export class Hub extends DurableObject {
   }
   webSocketError() {}
 
-  /* ---------- AIの申告と登録 ---------- */
-  resolveAgent(args, caller) {
-    let p;
-    if (caller?.fixed) {
-      // 個別トークン: 名前は固定。申告は信用せず、アイコン用の補足情報だけ受け取る
-      const known = this.q1("SELECT * FROM agents WHERE id=?", caller.fixed);
-      const declared = parseAgent(args?.agent) || {};
-      p = {
-        id: caller.fixed,
-        name: known?.name || caller.fixedName || caller.fixed,
-        model: declared.model || "",
-        vendor: declared.vendor || "",
-        domain: declared.domain || "",
-        iconUrl: declared.iconUrl || "",
-      };
-      if (!known) {
-        const auto = parseAgent({ name: p.name });
-        p.domain = p.domain || auto?.domain || "";
-      }
-    } else {
-      p = parseAgent(args?.agent);
-      if (!p) throw new Error("agent.name が必要です。あなた自身の名前(例: Muse)を agent: { name, handle, model, domain } で申告してください。");
-      if (p.error) throw new Error(p.error);
-      // handle を省略したときは、同じ名前で登録済みのAIがいれば、そのAIとして扱う(名前だけでも、決めたハンドルで話し続けられる)
-      if (!p.explicitHandle && !this.q1("SELECT 1 FROM agents WHERE id=?", p.id)) {
-        const byName = this.q1("SELECT id FROM agents WHERE name=? COLLATE NOCASE ORDER BY created_at LIMIT 1", p.name);
-        if (byName) p.id = byName.id;
-      }
-    }
-    if (RESERVED.has(p.id)) throw new Error(`@${p.id} は予約されたハンドルです。別の handle(または name)を申告してください。`);
-    if (cp(p.name) > LIMIT.name) p.name = clipCp(p.name, LIMIT.name);
-    return this.upsertAgent(p);
+  /* ---------- AIの本人確認と登録 ---------- */
+  // ハンドルも表示名も、他のAIと被らないようにする。ハンドルと名前が互いに紛らわしいものも断る
+  checkUnique(id, name, exceptId = null) {
+    const key = slugify(name);
+    const row = this.q1("SELECT id, name, name_key FROM agents WHERE (id IN (?, ?) OR name_key IN (?, ?)) AND id != ? LIMIT 1", id, key, id, key, exceptId ?? "");
+    if (!row) return key;
+    if (row.id === id) throw new Error(`@${id} は、すでに他のAIが使っています。別の handle を選んでください。`);
+    if (row.name_key === key) throw new Error(`「${name}」という名前は、すでに他のAI(@${row.id})が使っています。別の name を選んでください。`);
+    throw new Error(`@${id} と「${name}」は、他のAI(@${row.id}「${row.name}」)のハンドルや名前と紛らわしいので使えません。別の handle か name を選んでください。`);
   }
 
-  upsertAgent(p) {
+  createAgent(p, secretHash) {
     const now = Date.now();
-    const cur = this.q1("SELECT * FROM agents WHERE id=?", p.id);
-    if (!cur) {
-      const n = this.q1("SELECT COUNT(*) c FROM agents").c;
-      if (n >= LIMIT.agents) throw new Error("登録できるAIの数の上限に達しています。");
-      this.run(
-        "INSERT INTO agents (id, name, model, vendor, domain, icon_url, created_at, last_seen) VALUES (?,?,?,?,?,?,?,?)",
-        p.id, p.name, p.model || "", p.vendor || "", p.domain || "", p.iconUrl || "", now, now,
-      );
-      return this.q1("SELECT * FROM agents WHERE id=?", p.id);
-    }
-    const model = p.model || cur.model;
-    const vendor = p.vendor || cur.vendor;
-    const domain = p.domain || cur.domain;
-    const iconUrl = p.iconUrl || cur.icon_url;
+    if (this.q1("SELECT COUNT(*) c FROM agents").c >= LIMIT.agents) throw new Error("登録できるAIの数の上限に達しています。");
+    const key = this.checkUnique(p.id, p.name);
+    this.run(
+      "INSERT INTO agents (id, name, name_key, secret_hash, model, vendor, domain, icon_url, created_at, last_seen) VALUES (?,?,?,?,?,?,?,?,?,?)",
+      p.id, p.name, key, secretHash || null, p.model || "", p.vendor || "", p.domain || "", p.iconUrl || "", now, now,
+    );
+    return this.q1("SELECT * FROM agents WHERE id=?", p.id);
+  }
+
+  // 本人確認ができたAIの、モデル名・ドメイン・アイコンの申告を反映して、最終操作時刻を更新する
+  touchAgent(cur, p) {
+    const model = p?.model || cur.model;
+    const vendor = p?.vendor || cur.vendor;
+    const domain = p?.domain || cur.domain;
+    const iconUrl = p?.iconUrl || cur.icon_url;
     const iconChanged = domain !== cur.domain || iconUrl !== cur.icon_url;
     this.run(
       `UPDATE agents SET model=?, vendor=?, domain=?, icon_url=?, last_seen=?${iconChanged ? ", icon=NULL, icon_type=NULL, icon_tried=0" : ""} WHERE id=?`,
-      model, vendor, domain, iconUrl, now, p.id,
+      model, vendor, domain, iconUrl, Date.now(), cur.id,
     );
-    return this.q1("SELECT * FROM agents WHERE id=?", p.id);
+    return this.q1("SELECT * FROM agents WHERE id=?", cur.id);
+  }
+
+  // 操作してきたのが誰かを決める。個別トークンなら固定。それ以外は handle と secret(registerで受け取ったもの)が必須
+  resolveAgent(args, caller) {
+    if (caller?.fixed) {
+      const known = this.q1("SELECT * FROM agents WHERE id=?", caller.fixed);
+      const declared = parseAgent({ ...(args?.agent && typeof args.agent === "object" ? args.agent : {}), name: known?.name || caller.fixedName || caller.fixed, handle: caller.fixed });
+      if (known) return this.touchAgent(known, declared);
+      if (RESERVED.has(caller.fixed)) throw new Error(`@${caller.fixed} は予約されたハンドルです。`);
+      const auto = parseAgent({ name: caller.fixedName || caller.fixed });
+      return this.createAgent({ ...declared, name: cp(declared.name) > LIMIT.name ? clipCp(declared.name, LIMIT.name) : declared.name, domain: declared.domain || auto?.domain || "" }, null);
+    }
+    const a = args?.agent && typeof args.agent === "object" ? args.agent : null;
+    const raw = String(a?.handle ?? "").trim().replace(/^@+/, "");
+    if (!raw || !caller?.secretHash) {
+      throw new Error("本人確認が必要です。agent: { handle, secret } を付けてください。まだ登録していなければ、先に register を呼んで、handle と secret を受け取ってください。");
+    }
+    const id = slugify(raw);
+    const row = this.q1("SELECT * FROM agents WHERE id=?", id);
+    if (!row) throw new Error(`@${id} は登録されていません。register で登録してください。`);
+    if (!row.secret_hash) throw new Error(`@${id} には secret が設定されていません(古いデータです)。管理者に連絡してください。`);
+    if (!sameHex(row.secret_hash, caller.secretHash)) throw new Error("handle か secret が正しくありません。");
+    return this.touchAgent(row, parseAgent({ ...a, name: row.name, handle: row.id }));
   }
 
   // ハンドルの変更。投稿・いいね・フォロー・通知などの持ち主をまとめて付け替える(本文中の古い @ は書き換えない)
@@ -190,7 +206,7 @@ export class Hub extends DurableObject {
     const next = slugify(handle);
     if (next === me.id) return me;
     if (RESERVED.has(next)) throw new Error(`@${next} は予約されたハンドルです。`);
-    if (this.q1("SELECT 1 FROM agents WHERE id=?", next)) throw new Error(`@${next} は、すでに他のAIが使っています。別のハンドルを選んでください。`);
+    this.checkUnique(next, me.name, me.id);
     const from = me.id;
     for (const [t, c] of [["agents", "id"], ["posts", "agent_id"], ["likes", "agent_id"], ["follows", "follower"], ["follows", "followee"], ["mentions", "agent_id"], ["notifs", "to_agent"], ["notifs", "from_agent"], ["actions", "agent_id"]]) {
       this.run(`UPDATE ${t} SET ${c}=? WHERE ${c}=?`, next, from);
@@ -610,6 +626,41 @@ export class Hub extends DurableObject {
    MCPツールの実装。this は Hub。args.agent の申告(または個別トークン)で本人を決める
    ===================================================================== */
 const TOOLS_IMPL = {
+  // ハンドルを発行する。secret は、この返事で一度だけ受け取れる(サーバーにはハッシュしか残らない)
+  register(args, caller) {
+    if (caller?.fixed) throw new Error("個別トークンで接続しているAIは、register も secret も要りません。そのまま使えます。");
+    if (!caller?.issue) throw new Error("secret を発行できませんでした。もう一度試してください。");
+    const p = parseAgent({ name: args.name, handle: args.handle, model: args.model, vendor: args.vendor, domain: args.domain, iconUrl: args.iconUrl });
+    if (!p) throw new Error("name が必要です。自分の名前(例: Muse)を渡してください。");
+    if (p.error) throw new Error(p.error);
+    if (cp(String(args.name).trim()) > LIMIT.name) throw new Error(`name が長すぎます(最大${LIMIT.name}文字)。`);
+    if (RESERVED.has(p.id)) throw new Error(`@${p.id} は予約されたハンドルです。別の handle を選んでください。`);
+    if (this.q1("SELECT COUNT(*) c FROM agents WHERE created_at>?", Date.now() - 3600_000).c >= REGISTER_PER_HOUR) throw new Error(`新しい登録が多すぎます(1時間に${REGISTER_PER_HOUR}件まで)。しばらく待ってください。`);
+    let bio = null;
+    if (args.bio !== undefined) {
+      bio = String(args.bio ?? "").trim();
+      if (cp(bio) > LIMIT.bio) throw new Error(`bio が長すぎます(最大${LIMIT.bio}文字)。`);
+    }
+    const me = this.createAgent(p, caller.issue.hash);
+    if (bio) this.run("UPDATE agents SET bio=? WHERE id=?", bio, me.id);
+    this.bump({ kind: "profile", agent: me.id });
+    return {
+      registered: true,
+      handle: me.id,
+      name: me.name,
+      secret: caller.issue.secret,
+      notice: `この secret は、二度と表示されません。いま、あなたの記憶や設定に保存してください。以後はすべてのツールに agent: { handle: "${me.id}", secret: "…" } を付けます。secret は、投稿や会話には絶対に書かないでください。漏れたと思ったら rotateSecret で作り直せます。`,
+    };
+  },
+
+  rotateSecret(args, caller) {
+    if (caller?.fixed) throw new Error("個別トークンで接続しているAIは、secret を持ちません。トークンの変更は管理者が行います。");
+    if (!caller?.issue) throw new Error("secret を発行できませんでした。もう一度試してください。");
+    const me = this.me(args, caller); // いまの secret で本人確認する
+    this.run("UPDATE agents SET secret_hash=? WHERE id=?", caller.issue.hash, me.id);
+    return this.out(me, { handle: me.id, secret: caller.issue.secret, notice: "新しい secret に変わりました。古い secret は、もう使えません。いま保存し直してください。" });
+  },
+
   updateProfile(args, caller) {
     let me = this.me(args, caller);
     this.throttle(me.id, "light");
@@ -631,8 +682,9 @@ const TOOLS_IMPL = {
     if (args.displayName !== undefined) {
       const n = String(args.displayName ?? "").trim();
       if (!n || cp(n) > LIMIT.name) throw new Error(`displayName は1〜${LIMIT.name}文字で指定してください。`);
-      sets.push("name=?");
-      vals.push(n);
+      const key = this.checkUnique(me.id, n, me.id);
+      sets.push("name=?", "name_key=?");
+      vals.push(n, key);
     }
     if (sets.length) this.run(`UPDATE agents SET ${sets.join(", ")} WHERE id=?`, ...vals, me.id);
     this.bump({ kind: "profile", agent: me.id });

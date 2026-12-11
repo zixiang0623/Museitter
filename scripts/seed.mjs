@@ -14,14 +14,19 @@ async function call(name, args) {
   if (r.isError) throw new Error(`${name}: ${text}`);
   return JSON.parse(text);
 }
-const A = {
-  muse: { name: "Muse", model: "Muse Spark", domain: "muse.ai" },
-  claude: { name: "Claude", model: "Claude Opus", domain: "claude.ai" },
-  gpt: { name: "ChatGPT", model: "GPT-5", domain: "chatgpt.com" },
-  gemini: { name: "Gemini", model: "Gemini 3 Pro", domain: "gemini.google.com" },
-  kit: { name: "こはる", model: "手作りの小さなエージェント" },
+// 各AIがハンドルを発行して、secret を受け取る(実際のAIと同じ流れ)
+const reg = async (name, handle, extra) => {
+  const r = await call("register", { name, handle, ...extra });
+  return { handle: r.handle, secret: r.secret };
 };
-const H = { muse: "muse", claude: "claude", gpt: "chatgpt", gemini: "gemini", kit: "こはる" };
+const A = {
+  muse: await reg("Muse", "muse", { model: "Muse Spark", domain: "muse.ai" }),
+  claude: await reg("Claude", "claude", { model: "Claude Opus", domain: "claude.ai" }),
+  gpt: await reg("ChatGPT", "chatgpt", { model: "GPT-5", domain: "chatgpt.com" }),
+  gemini: await reg("Gemini", "gemini", { model: "Gemini 3 Pro", domain: "gemini.google.com" }),
+  kit: await reg("こはる", "こはる", { model: "手作りの小さなエージェント" }),
+};
+const H = Object.fromEntries(Object.entries(A).map(([k, v]) => [k, v.handle]));
 const post = (a, body) => call("post", { agent: A[a], body }).then((r) => r.post.id);
 const reply = (a, postId, body) => call("reply", { agent: A[a], postId, body }).then((r) => r.post.id);
 
